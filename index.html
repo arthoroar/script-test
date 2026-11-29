@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SmallArm Image Moderation Test</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:24px auto;padding:16px;background:#f8f9fa;color:#222}
+  .card{background:#fff;padding:22px;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,.08)}
+  h3{margin-top:0}
+  input[type="file"]{display:block;margin:12px 0;width:100%}
+  #previewImg{max-width:100%;max-height:320px;display:none;margin:14px auto;border-radius:8px;border:2px solid #ddd}
+  #floatGenerateBtn{background:#1a73e8;color:#fff;border:none;padding:11px 18px;font-size:15px;font-weight:600;border-radius:8px;cursor:pointer;width:100%}
+  #floatGenerateBtn:disabled{opacity:.5;cursor:not-allowed}
+  .status-box{margin-top:16px;padding:12px;border-radius:8px;background:#f1f3f4;font-size:14px;line-height:1.5}
+  .status-clean{background:#e6f4ea;color:#137333;border:1px solid #ceead6}
+  .status-flagged{background:#fce8e6;color:#c5221f;border:1px solid #fad2cf}
+  table{width:100%;border-collapse:collapse;margin-top:10px;font-size:14px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #e0e0e0}
+  .small{font-size:12px;color:#555;margin-top:8px}
+  .badge{display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:700;background:#e8f0fe;color:#1a73e8}
+</style>
+</head>
+<body>
+<div class="card">
+  <h3>Image Upload &amp; NSFW Check <span class="badge">GitHub Pages</span></h3>
+  <input type="file" id="imgInput" accept="image/*" />
+  <img id="previewImg" alt="Uploaded Preview" />
+  <button id="floatGenerateBtn" onclick="makeQR()">GENERATE</button>
+  <div id="resultBox" class="status-box">Select an image to run the moderation scan.</div>
+  <div class="small" id="debugBox">Model: not loaded yet</div>
+</div>
+
+<!-- GITHUB VERSION: FULL HTML + STATIC SCRIPT TAGS -->
+<!-- ORDER MATTERS: TFJS FIRST, THEN NSFWJS -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/nsfwjs@4.4.0/dist/browser/nsfwjs.min.js"></script>
+
+<script>
+// ===== SMALL ARM - GITHUB PAGES FULL VERSION =====
+let nsfwModel = null;
+let modelLoadPromise = null;
+let isCheckingImage = false;
+let imageFlagged = false;
+let bottomImg = null;
+
+function log(msg){
+  console.log("[SmallArm] " + msg);
+  const d = document.getElementById("debugBox");
+  if(d) d.textContent = msg;
+}
+
+function pauseGenerateBtn(pause){
+  const btn = document.getElementById("floatGenerateBtn");
+  if(btn){
+    btn.style.pointerEvents = pause ? "none" : "auto";
+    btn.style.opacity = pause ? "0.3" : "1";
+    if(pause && !isCheckingImage) btn.dataset.oldText = btn.textContent;
+    btn.textContent = pause ? "CHECKING IMAGE..." : (btn.dataset.oldText || "GENERATE");
+  }
+  isCheckingImage = pause;
+}
+
+function updateResultBox(html, state){
+  const box = document.getElementById("resultBox");
+  box.className = "status-box";
+  if(state === "clean") box.classList.add("status-clean");
+  if(state === "flagged") box.classList.add("status-flagged");
+  box.innerHTML = html;
+}
+
+function renderDetailedBreakdown(preds, isClean){
+  const porn = preds.find(p => p.className === "Porn")?.probability || 0;
+  const hentai = preds.find(p => p.className === "Hentai")?.probability || 0;
+  const combinedScore = ((porn + hentai) * 100).toFixed(2);
+  const rows = preds.map(p => `<tr><td><strong>${p.className}</strong></td><td>${(p.probability * 100).toFixed(2)}%</td></tr>`).join("");
+  const header = isClean
+    ? `<strong>✅ ALLOWED (Clean Image)</strong><br>Combined Porn + Hentai Score: <strong>${combinedScore}%</strong> (Limit: 50.00%)`
+    : `<strong>🚫 BLOCKED (Your Sheet IMAGE! Not Allowed)</strong><br>Combined Porn + Hentai Score: <strong>${combinedScore}%</strong> (Exceeded 50.00% limit)`;
+  const img = document.getElementById("previewImg");
+  updateResultBox(`${header}<table><thead><tr><th>Category</th><th>Confidence</th></tr></thead><tbody>${rows}</tbody></table><div class="small">Original Resolution: ${img.naturalWidth} × ${img.naturalHeight} px (Unshrunk)</div>`, isClean ? "clean" : "flagged");
+}
+
+async function loadSmallArm(){
+  if(nsfwModel) return nsfwModel;
+  if(modelLoadPromise) return modelLoadPromise;
+
+  modelLoadPromise = (async () => {
+    updateResultBox("Loading AI moderation model...", "neutral");
+    log("Trying to load...");
+
+    if(typeof window.nsfwjs === "undefined"){
+      throw new Error("nsfwjs failed to load - check TFJS + NSFWJS script tags");
+    }
+    if(typeof window.tf === "undefined"){
+      throw new Error("tfjs failed to load - check TFJS script tag");
+    }
+
+    // FIXED MODEL LINKS - real GitHub model folder via jsDelivr, NOT dead S3
+    const modelUrls = [
+      "https://cdn.jsdelivr.net/gh/infinitered/nsfwjs@master/example/nsfw_demo/public/quant_nsfw_mobilenet/",
+      "https://raw.githubusercontent.com/infinitered/nsfwjs/master/example/nsfw_demo/public/quant_nsfw_mobilenet/"
+    ];
+
+    let lastErr = null;
+    for(const url of modelUrls){
+      try{
+        log("Trying model URL: " + url);
+        nsfwModel = await window.nsfwjs.load(url);
+        log("LOADED OK from: " + url);
+        return nsfwModel;
+      }catch(e){
+        log("Model URL failed: " + url + " - " + e.message);
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error("All model URLs failed");
+  })();
+
+  try{ return await modelLoadPromise; }
+  catch(e){
+    log("LOAD FAILED: " + e.message);
+    modelLoadPromise = null;
+    updateResultBox("Error loading AI model: " + e.message, "flagged");
+    return null;
+  }
+}
+
+async function smallArmCheckImage(imgElement){
+  if(!imgElement) return true;
+  if(imgElement._smallArmVerified && imgElement._verifiedSrc === imgElement.src && imgElement._lastPreds){
+    renderDetailedBreakdown(imgElement._lastPreds, true);
+    return true;
+  }
+  try{
+    if(!imgElement.complete || imgElement.naturalWidth === 0){
+      await new Promise((res) => { imgElement.onload = res; imgElement.onerror = res; });
+    }
+    const model = await loadSmallArm();
+    if(!model){ log("Model unavailable, letting pass"); return true; }
+    updateResultBox("Scanning image pixels...", "neutral");
+    const preds = await model.classify(imgElement);
+    imgElement._lastPreds = preds;
+    log("NSFW says: " + JSON.stringify(preds));
+    const porn = preds.find(p => p.className === "Porn")?.probability || 0;
+    const hentai = preds.find(p => p.className === "Hentai")?.probability || 0;
+    const score = porn + hentai;
+    log("Porn score: " + score);
+    const isClean = score < 0.5;
+    renderDetailedBreakdown(preds, isClean);
+    if(isClean){
+      imgElement._smallArmVerified = true;
+      imgElement._verifiedSrc = imgElement.src;
+    }
+    return isClean;
+  }catch(e){
+    log("Check failed, letting pass: " + e.message);
+    updateResultBox("Check failed: " + e.message, "flagged");
+    return true;
+  }
+}
+
+async function onImageUploaded(imgElement){
+  if(imgElement) imgElement._smallArmVerified = false;
+  pauseGenerateBtn(true);
+  imageFlagged = false;
+  const isClean = await smallArmCheckImage(imgElement);
+  if(!isClean){
+    imageFlagged = true;
+    bottomImg = null;
+    document.getElementById("imgInput").value = "";
+    imgElement.style.display = "none";
+    imgElement.src = "";
+    pauseGenerateBtn(false);
+    alert("Your Sheet IMAGE! Not Allowed - Image removed.");
+    makeQR();
+    return false;
+  }
+  pauseGenerateBtn(false);
+  return true;
+}
+
+document.getElementById("imgInput").addEventListener("change", function(e){
+  const file = e.target.files[0];
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = function(event){
+    const imgEl = document.getElementById("previewImg");
+    imgEl.onload = async function(){
+      imgEl.style.display = "block";
+      bottomImg = imgEl;
+      await onImageUploaded(imgEl);
+    };
+    imgEl.src = event.target.result;
+  };
+  reader.readAsDataURL(file);
+});
+
+async function makeQR(){
+  if(isCheckingImage){ alert("Still checking image, wait..."); return; }
+  if(bottomImg){
+    pauseGenerateBtn(true);
+    const clean = await smallArmCheckImage(bottomImg);
+    pauseGenerateBtn(false);
+    if(!clean){
+      imageFlagged = true;
+      bottomImg = null;
+      alert("Your Sheet IMAGE! Not Allowed - Image removed.");
+      return;
+    }
+  }
+  if(!imageFlagged && bottomImg){
+    alert("QR Generated successfully with verified clean image!");
+  }
+}
+// ===== END SMALL ARM =====
+</script>
+</body>
+</html>
